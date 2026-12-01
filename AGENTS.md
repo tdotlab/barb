@@ -1,33 +1,22 @@
 # Agent instructions
 
-Read these before changing code:
+Barb has two versions in one repository: `rust/` (the full one) and `c/` (the one built into
+RingTail). Before changing either, read its own `AGENTS.md` and `ARCHITECTURE.md`; run its tests
+from its folder (`python3 tools/test.py` in `rust/`; `make test`, or `build.cmd test` on Windows,
+in `c/`).
 
-- `docs/ARCHITECTURE.md`: the map. The event/action design, what each file is for, the rules the
-  conversation must keep, and which test covers what.
-- `TODO.md`: what is next, with a model suggestion for each task.
-- `README.md`: what Barb does and how to run it.
+- `README.md`: what Barb is and the layout.
+- `docs/VERSIONS.md`: why there are two versions and where they differ.
+- `docs/SESSIONS.md`: the saved-conversation format. It is what the two must agree on; change
+  it in both or bump its version.
+- `TODO.md`: what is next, for both, with a model suggestion for each task.
 
-`make test` runs everything: the core's unit tests, the agent scenarios and a randomized
-chaos test (all under the address and undefined-behaviour sanitizers), then the end-to-end
-test against a fake API. Run it before committing. It takes about half a minute.
+Rules for both:
 
-The rules that keep this project what it is:
-
-- `src/core` is portable C with no system calls: it includes only `stddef.h`, `stdint.h` and
-  `string.h`, and calls nothing beyond the string functions. It must stay compilable as ISO C11
-  (`-std=c11 -pedantic`) because RingTail, which has no real libc, has to be able to build it.
-  Anything that touches the system belongs in `src/posix` (or a future platform folder).
-- The core never sees the API key. The platform adds credentials to the request.
-- Every `tool_use` the model makes must get a `tool_result` in the next user message, whatever
-  happens in between. `tests/harness.h` checks this on every request the agent builds; if you
-  change the agent, the chaos test in `tests/test_agent.c` is the one that will tell you.
-- Tool results are written for a model to read: say what happened and what to do next.
-- New code gets tests, and the tests get mutation-checked: add the ways it could break to the
-  table in `tools/mutate.py` and run it (`python3 tools/mutate.py WORD` runs the matching ones).
-  Every mutation must be caught, or carry a note saying why it changes nothing.
-- Sanitizer builds need gcc here; this container's clang has no sanitizer runtime. Both
-  compilers build the project clean with `-Wall -Wextra -Werror`.
-- `src/ringtail` builds only inside a RingTail checkout: `tools/to_ringtail.sh ../ringtail`, then
-  `make test` there (its `barb_tests` drive Barb over the serial console against a fake API). RingTail's
-  printf has no precision, so `%.*s` prints nothing useful; the NUL after every action string
-  (agent.h) is what lets platform code use plain `%s`.
+- No dependencies. Barb is a from-scratch showcase (T's decision, 2026-11-23): no library and no
+  crate, not even a small one, to save effort. `curl` for HTTPS is the one outside program.
+- The versions do not chase each other. A feature goes into Rust first; it goes into C only when
+  T asks for it there, and C keeps working on RingTail with nothing else installed. A fix for a bug
+  both have goes into both.
+- Each version's own rules (the core does no I/O and never sees the API key, every `tool_use` gets
+  its `tool_result`, new code gets tests and mutation checks) are in its `AGENTS.md`.
