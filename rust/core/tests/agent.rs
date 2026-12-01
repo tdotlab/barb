@@ -787,6 +787,83 @@ fn permissions() {
     assert_eq!(w.result("b1"), "f\n[exit code: 0]");
 }
 
+// What the user sees of a bash call: the command when nobody was asked, and a capped, cleaned preview of the output.
+#[test]
+fn bash_display() {
+    // Auto-approved: the command is printed, since the title is only the model's own words.
+    let mut w = World::new(true);
+    let lines: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    w.procs.push(("cat big", lines.into_bytes(), 0, 0));
+    w.reply_tools(&[tool("b1", "bash", r#"{"command":"cat big","description":"Disk free"}"#)]);
+    w.reply_text("ok");
+    w.input("go");
+    assert!(w.said("bash Disk free"));
+    assert!(w.said("  $ cat big"));
+    assert!(w.said("  | line 1"));
+    assert!(w.said("  | line 20"));
+    assert!(!w.said("  | line 21")); // the cap is 20 lines
+    assert!(w.said("  | ... 10 more lines"));
+    w.result_has("b1", "line 30\n[exit code: 0]"); // the model still gets all of it
+
+    // One line over the cap says "line", not "lines".
+    let mut w = World::new(true);
+    let lines: String = (1..=21).map(|i| format!("n{i}\n")).collect();
+    w.procs.push(("seq", lines.into_bytes(), 0, 0));
+    w.reply_tools(&[tool("b1", "bash", r#"{"command":"seq"}"#)]);
+    w.reply_text("ok");
+    w.input("go");
+    assert!(w.said("  | ... 1 more line"));
+    assert!(!w.said("1 more lines"));
+
+    // Exactly the cap: no footer. A long line is cut; control and malformed bytes become "?"; good UTF-8 stays.
+    let mut w = World::new(true);
+    let mut odd: Vec<u8> = b"esc \x1b[31mred\x1b[0m\nbad \xff z\ncaf\xc3\xa9\nc1 \xc2\x9b x\nbell \x07 tab\there\n\
+ovl \xe0\x80\x80 x\nsur \xed\xa0\x80 x\nbig \xf4\x90\x80\x80 x\novl4 \xf0\x80\x80\x80 x\nemo \xf0\x9f\x98\x80 x\nshort \xe2\x82\n"
+        .to_vec();
+    odd.extend(std::iter::repeat(b'x').take(150));
+    odd.push(b'\n');
+    w.procs.push(("odd", odd, 0, 0));
+    w.reply_tools(&[tool("b1", "bash", r#"{"command":"odd"}"#)]);
+    w.reply_text("ok");
+    w.input("go");
+    assert!(w.said("  | esc ?[31mred?[0m"));
+    assert!(w.said("  | bad ? z"));
+    assert!(w.said("  | caf\u{e9}"));
+    assert!(w.said("  | c1 ?? x"));
+    assert!(w.said("  | bell ? tab\there"));
+    assert!(w.said("  | ovl ??? x")); // overlong forms and surrogates are not text
+    assert!(w.said("  | sur ??? x"));
+    assert!(w.said("  | big ???? x"));
+    assert!(w.said("  | ovl4 ???? x"));
+    assert!(w.said("  | emo \u{1F600} x")); // a four-byte character is
+    assert!(w.said("  | short ??")); // a cut-off sequence is not
+    assert!(w.said("xxxxxxxxxxxxxxxxxxxx ..."));
+    assert!(!w.said("more line"));
+    for (_, t) in &w.says {
+        assert!(t.chars().all(|c| c == '\n' || c == '\t' || (c >= ' ' && c != '\u{7f}' && c != '\u{fffd}')), "{t:?}");
+    }
+
+    // Asked: the command is already in the question, so it is not printed again; the output still is.
+    let mut w = World::new(false);
+    w.ask_answer = Some(Answer::Yes);
+    w.procs.push(("echo", b"hello\n".to_vec(), 0, 0));
+    w.reply_tools(&[tool("b1", "bash", r#"{"command":"echo hello"}"#)]);
+    w.reply_text("ok");
+    w.input("go");
+    assert_eq!(w.asks.len(), 1);
+    assert!(!w.said("  $ echo hello"));
+    assert!(w.said("  | hello"));
+
+    // No output, no preview.
+    let mut w = World::new(true);
+    w.procs.push(("true", vec![], 0, 0));
+    w.reply_tools(&[tool("b1", "bash", r#"{"command":"true"}"#)]);
+    w.reply_text("ok");
+    w.input("go");
+    assert!(!w.said("  | "));
+    assert!(w.said("  exit 0"));
+}
+
 #[test]
 fn bash() {
     let mut w = World::new(true);

@@ -420,6 +420,21 @@ MUTATIONS = [
     ('win-compact-error-ignored', 'barb/src/win32/mod.rs', 'std::env::var_os("BARB_COMPACT_AT")) {\n        Ok(n) => n,\n', 'std::env::var_os("BARB_COMPACT_AT")) {\n        Ok(n) => n,\n        Err(_) if true => 0,\n', E2E),
     ('win-compact-env-misnamed', 'barb/src/win32/mod.rs', 'std::env::var_os("BARB_COMPACT_AT")', 'std::env::var_os("BARB_COMPACTAT")', E2E),
     ('win-question-unasked-allowed', 'barb/src/win32/mod.rs', '            self.push(Ev::Answer { id, answer: Answer::No });\n            return;', '            self.push(Ev::Answer { id, answer: Answer::Yes });\n            return;', E2E),
+    # bash display: the command when nobody is asked, a capped and cleaned preview of the output
+    ('show-no-cap', 'core/src/tools.rs', 'const SHOW_LINES: usize = 20;', 'const SHOW_LINES: usize = 200;', AGENT),
+    ('show-no-footer', 'core/src/tools.rs', '    if total > shown {', '    if false {', AGENT),
+    ('show-footer-plural', 'core/src/tools.rs', 'if more == 1 { " more line" } else { " more lines" }', '" more lines"', AGENT),
+    ('show-no-column-cut', 'core/src/tools.rs', 'const SHOW_COLS: usize = 120;', 'const SHOW_COLS: usize = 1200;', AGENT),
+    ('show-raw-controls', 'core/src/tools.rs', "len == 1 && (ch == b'\\t' || (32..127).contains(&ch))", 'true', AGENT),
+    ('show-allows-c1', 'core/src/tools.rs', 'if c == 0xC2 && s[1] < 0xA0 { 0 } else { 2 }', '2', AGENT),
+    ('show-allows-overlong3', 'core/src/tools.rs', 'let overlong = c == 0xE0 && s[1] < 0xA0;', 'let overlong = false;', AGENT),
+    ('show-allows-surrogate', 'core/src/tools.rs', 'let surrogate = c == 0xED && s[1] >= 0xA0;', 'let surrogate = false;', AGENT),
+    ('show-allows-overlong4', 'core/src/tools.rs', 'let overlong = c == 0xF0 && s[1] < 0x90;', 'let overlong = false;', AGENT),
+    ('show-allows-past-max', 'core/src/tools.rs', 'let past_max = c == 0xF4 && s[1] >= 0x90;', 'let past_max = false;', AGENT),
+    ('show-no-utf8', 'core/src/tools.rs', '            if len > 1 {\n                b.extend_from_slice', '            if false {\n                b.extend_from_slice', AGENT),
+    ('show-no-command-echo', 'core/src/tools.rs', '    if !ask_first {\n        // Nobody', '    if false {\n        // Nobody', AGENT),
+    ('show-command-when-asked', 'core/src/tools.rs', '    if !ask_first {\n        // Nobody', '    if true {\n        // Nobody', AGENT),
+    ('show-no-output', 'core/src/tools.rs', '    say_output(g, &out);\n', '', AGENT),
 ]
 
 

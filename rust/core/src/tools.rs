@@ -704,6 +704,10 @@ fn bash_begin(g: &mut Agent, input: &[u8]) -> R {
     push!(w; if desc.is_empty() { text::first_line(&cmd, 100) } else { &desc[..] });
     say_tool(g, "bash", &w);
     let ask_first = needs_ask(g, BIT_BASH);
+    if !ask_first {
+        // Nobody is being asked, so the command itself goes on the screen: the title above is the model's own words.
+        g.say(Style::Tool, cat!("  $ ", text::first_line(&cmd, 120)));
+    }
     let mut d = Bytes::new();
     if ask_first {
         d = cat!(if bg { "run in the background:\n" } else { "run:\n" }, cmd);
@@ -746,6 +750,79 @@ fn bash_go(g: &mut Agent) -> R {
     Ok(())
 }
 
+/// The length of the well-formed UTF-8 sequence of two or more bytes at the start of `s`, or 0 if
+/// there is none. C1 control characters (U+0080 to U+009F) count as none: some terminals obey them.
+fn utf8_seq(s: &[u8]) -> usize {
+    let cont = |i: usize| s.get(i).is_some_and(|&c| c & 0xC0 == 0x80);
+    match s.first() {
+        Some(&c @ 0xC2..=0xDF) if cont(1) => {
+            if c == 0xC2 && s[1] < 0xA0 { 0 } else { 2 }
+        }
+        Some(&c @ 0xE0..=0xEF) if cont(1) && cont(2) => {
+            let overlong = c == 0xE0 && s[1] < 0xA0;
+            let surrogate = c == 0xED && s[1] >= 0xA0;
+            if overlong || surrogate { 0 } else { 3 }
+        }
+        Some(&c @ 0xF0..=0xF4) if cont(1) && cont(2) && cont(3) => {
+            let overlong = c == 0xF0 && s[1] < 0x90;
+            let past_max = c == 0xF4 && s[1] >= 0x90; // past U+10FFFF
+            if overlong || past_max { 0 } else { 4 }
+        }
+        _ => 0,
+    }
+}
+
+/// Output the user should see: up to SHOW_LINES lines of a command's output, each cut at SHOW_COLS
+/// bytes, with control characters and malformed bytes made harmless (the output is whatever the
+/// command printed, and it goes to a terminal). The model gets the real output; this is only the
+/// preview.
+fn say_output(g: &mut Agent, out: &[u8]) {
+    const SHOW_LINES: usize = 20;
+    const SHOW_COLS: usize = 120;
+    if out.is_empty() {
+        return;
+    }
+    let mut total = out.iter().filter(|&&c| c == b'\n').count();
+    if out.last() != Some(&b'\n') {
+        total += 1;
+    }
+    let mut b = Bytes::new();
+    let mut shown = 0;
+    let mut i = 0;
+    while i < out.len() && shown < SHOW_LINES {
+        let j = out[i..].iter().position(|&c| c == b'\n').map_or(out.len(), |k| i + k);
+        if shown > 0 {
+            b.push(b'\n');
+        }
+        push!(b; "  | ");
+        let mut k = i;
+        while k < j {
+            let ch = out[k];
+            let len = if ch >= 0x80 { utf8_seq(&out[k..j]) } else { 1 };
+            let step = len.max(1);
+            if k - i + step > SHOW_COLS {
+                break;
+            }
+            if len > 1 {
+                b.extend_from_slice(&out[k..k + len]);
+            } else {
+                b.push(if len == 1 && (ch == b'\t' || (32..127).contains(&ch)) { ch } else { b'?' });
+            }
+            k += step;
+        }
+        if k < j {
+            push!(b; " ...");
+        }
+        shown += 1;
+        i = j + 1;
+    }
+    if total > shown {
+        let more = total - shown;
+        push!(b; "\n  | ... ", more as u64, if more == 1 { " more line" } else { " more lines" });
+    }
+    g.say(Style::Tool, b);
+}
+
 fn bash_done(g: &mut Agent, exit: Exit, out: &[u8], note: &[u8]) -> R {
     if exit == Exit::Failed {
         let mut r = cat!("The command could not be started");
@@ -755,6 +832,7 @@ fn bash_done(g: &mut Agent, exit: Exit, out: &[u8], note: &[u8]) -> R {
         return Err(r);
     }
     let out = cap_output(out, OUTPUT_MAX);
+    say_output(g, &out);
     let mut r = Bytes::new();
     if out.is_empty() {
         push!(r; "(no output)\n");
