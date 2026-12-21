@@ -5,7 +5,8 @@
 // file and the agent keep so a request is never refused for its shape:
 //   - after an assistant message with tool_use blocks, the next user message
 //     starts with a tool_result for every one of them, in any order;
-//   - no empty text blocks and no empty messages (the builder drops them);
+//   - no text blocks that are empty or all white space, and no empty messages (the builder drops
+//     them), and the input of a tool_use is an object;
 //   - consecutive messages of one role are fine (the API merges them), but
 //     the agent adds to the last user message instead of starting another;
 //   - blocks the core does not know (thinking, and whatever comes next) are
@@ -25,7 +26,7 @@ typedef struct block {
     str_t text;      // TEXT: the text. TOOL_RESULT: the content. RAW: the block's JSON.
     str_t id;        // TOOL_USE: its id. TOOL_RESULT: the id it answers.
     str_t name;      // TOOL_USE
-    str_t input;     // TOOL_USE: the arguments, a JSON object as text
+    str_t input;     // TOOL_USE: the arguments as JSON text, as they came (an object, if the model did it right)
     int is_error;    // TOOL_RESULT
 } block_t;
 
@@ -47,7 +48,7 @@ msg_t* tr_new_msg(arena_t* a, transcript_t* t, int assistant);
 void msg_add(msg_t* m, block_t* b);
 // The user message to add blocks to: the last message if that is a user's, else a new one.
 msg_t* tr_user_msg(arena_t* a, transcript_t* t);
-int tr_add_text(arena_t* a, msg_t* m, str_t text);  // 0 on out of memory; empty text is skipped
+int tr_add_text(arena_t* a, msg_t* m, str_t text);  // 0 on out of memory; blank text is skipped
 // A copy of `in` with new messages and blocks (the strings are shared), so blocks can be added
 // to it without touching `in`. 0 on out of memory.
 int tr_copy(arena_t* a, const transcript_t* in, transcript_t* out);
@@ -71,6 +72,10 @@ typedef struct {
 // last block of the conversation, so a turn pays full price only for what is new.
 // 0 if the buffer ran out of memory.
 int api_request(sb_t* out, const api_cfg_t* cfg, const transcript_t* t);
+
+// Whether sending the API key to this base URL in the clear would let others see it: it is plain
+// http, and the host is not this machine.
+int api_base_exposed(const char* base);
 
 // ---- saved sessions ----
 //

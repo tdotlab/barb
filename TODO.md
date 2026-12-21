@@ -2,7 +2,7 @@
 
 Barb has two versions (`docs/VERSIONS.md`): `rust/` gets new features, `c/` stays the one built
 into RingTail and gets fixes and what T asks for there. Both are at v0.2.0 and pass their tests on
-Windows, with every mutation caught (the C version's newest work has not run on Linux yet). Each task below stands on its own. Model suggestions
+Windows and Linux. Each task below stands on its own. Model suggestions
 are for Claude and Codex: [Claude: Haiku, Sonnet, Opus] [Codex: Luna, Sol].
 
 ## Both
@@ -10,11 +10,6 @@ are for Claude and Codex: [Claude: Haiku, Sonnet, Opus] [Codex: Luna, Sol].
 **A live run of the Rust build.** One real task against a live model on Linux and one on Windows,
 interactive, with a background task and a Ctrl-C, as the C version had. The tests cover the same
 ground, but a live run is what found the C version's last bugs. Sonnet medium, Codex Luna medium.
-
-**The port's fixes, in C.** The Rust port found three things the C version still has: the
-plain-http warning matches `http://localhost.evil.com` as local (parse the host), the atomic-write
-test looks for leftovers in the wrong directory, and no end-to-end test checks that a foreground
-command's leftovers are killed. Sonnet medium.
 
 ## Rust
 
@@ -71,9 +66,8 @@ and sets no path: it needs the session listing, `-c`, `-r`, `--sessions`, `--no-
 `c/src/posix/main.c` has, over RingTail's calls, and dim thinking in its display. Sonnet medium,
 Codex Luna high.
 
-**Linux.** Saved sessions, verbose and compaction (2026-11-28) were tested on Windows only;
-`src/posix/main.c` has been syntax-checked and never run. `make test`, then `python3 tools/mutate.py`
-on Linux. Sonnet medium.
+**Mutations on Linux.** `make test` passes there; `python3 tools/mutate.py` has been run whole on
+Windows only, and on Linux for the rows of the 2026-12-21 fixes. Sonnet medium.
 
 **RingTail's copy.** `c/tools/to_ringtail.sh PATH/TO/RINGTAIL` copies the core and the RingTail
 platform into RingTail's `vendor/barb`. Run it after a change here, then RingTail's `make test`.

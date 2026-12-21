@@ -85,7 +85,7 @@ lines is one message, with its newlines: on a terminal with bracketed paste (nea
 the paste is marked, and otherwise Enters that arrive with more text right behind them are
 gathered. A paste that ends in a newline is sent; one that does not waits for you to finish the
 line. Lines you type one at a time are separate messages, as ever.
-`barb -p` exits 1 if the API call failed, so a script can tell.
+`barb -p` exits 1 if the API call failed, and 130 if Ctrl-C stopped it, so a script can tell.
 
 Project instructions: before the first request Barb reads `AGENTS.md` from the working directory
 (or `CLAUDE.md` if there is none) into the system prompt. A line that is only `@path` is replaced by
@@ -189,10 +189,11 @@ the summaries).
 - A command that is not run in the background is killed, with its children, when it ends or after
   its timeout (default 2 minutes, at most 10). Background tasks are killed when Barb exits.
 - `edit_file` and `write_file` follow symbolic links and write atomically, but do not keep file
-  ownership.
+  ownership. `write_file` will not replace a file that changed since the model last read it, and the
+  file tools leave pipes and devices alone.
 - The request body, which includes your files' contents, is written to a mode-0600 temporary file
   for curl and removed afterwards. The API key goes to curl on standard input, not the command line,
-  and it is removed from Barb's own environment once read, so the commands the model runs do not
+  and it is wiped from Barb's own environment once read, so the commands the model runs do not
   inherit it. If `ANTHROPIC_BASE_URL` is plain http (other than localhost), Barb warns that the key travels in
   the clear.
 

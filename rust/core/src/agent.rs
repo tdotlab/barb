@@ -268,8 +268,8 @@ pub struct Agent {
     pub(crate) tasks: Vec<Task>,
     /// Timers set with schedule_wakeup, newest first.
     pub(crate) wakes: Vec<Wake>,
-    /// Files the model has read (or written) this session.
-    seen: Vec<Bytes>,
+    /// Files the model has read (or written) this session, and what was in them (the `sum` of tools.rs).
+    seen: Vec<(Bytes, u64)>,
     /// BIT_*: the user said yes-always.
     pub(crate) always: u32,
 
@@ -282,8 +282,9 @@ pub struct Agent {
     quit_armed: bool,
     eof: bool,
     done: bool,
-    /// The last model call ended in an API error (the exit status when we finish).
-    failed: bool,
+    /// The exit status when we finish: 1 if the last model call ended in an API error, 130 if the
+    /// user interrupted the work and gave no more.
+    status: i32,
 
     /// Saves in flight; whether a failed one has been reported; how many times /clear or a
     /// compaction has started a new file.
@@ -377,7 +378,7 @@ impl Agent {
             quit_armed: false,
             eof: false,
             done: false,
-            failed: false,
+            status: 0,
             save_ops: Vec::new(),
             save_warned: false,
             parts: 0,
@@ -549,13 +550,16 @@ impl Agent {
         self.acts.push(Action::Say { style, text: text.into(), tokens: 0 });
     }
 
-    pub(crate) fn seen_has(&self, path: &[u8]) -> bool {
-        self.seen.iter().any(|p| p == path)
+    /// What the model knows of a file: None if it has not read (or written) it, else the sum
+    /// of what was in it. A file the user or a command has changed since is not one it may replace.
+    pub(crate) fn seen_get(&self, path: &[u8]) -> Option<u64> {
+        self.seen.iter().find(|p| p.0 == path).map(|p| p.1)
     }
 
-    pub(crate) fn seen_add(&mut self, path: &[u8]) {
-        if !self.seen_has(path) {
-            self.seen.push(path.to_vec());
+    pub(crate) fn seen_add(&mut self, path: &[u8], sum: u64) {
+        match self.seen.iter_mut().find(|p| p.0 == path) {
+            Some(p) => p.1 = sum,
+            None => self.seen.push((path.to_vec(), sum)),
         }
     }
 
@@ -799,7 +803,7 @@ impl Agent {
             Why::Overflow => {
                 push!(b; "\nThe conversation no longer fits the model's context window. /clear starts over.");
                 self.say(Style::Error, b);
-                self.failed = true;
+                self.status = 1;
             }
         }
     }
@@ -1122,7 +1126,7 @@ impl Agent {
                 }
                 self.say(Style::Error, b);
                 self.state = State::Idle;
-                self.failed = true;
+                self.status = 1;
                 return;
             }
         }
@@ -1155,7 +1159,7 @@ impl Agent {
                 }
                 self.say(Style::Error, b);
                 self.state = State::Idle;
-                self.failed = true;
+                self.status = 1;
                 return;
             }
         };
@@ -1163,7 +1167,7 @@ impl Agent {
             self.compact_done(r);
             return;
         }
-        self.failed = false;
+        self.status = 0;
 
         let mut calls = Vec::new();
         for b in &r.msg.blocks {
@@ -1417,6 +1421,7 @@ impl Agent {
             }
         }
         self.quit_armed = false;
+        self.status = 130; // until the model answers again: a script must not take this for success
     }
 
     fn on_proc(&mut self, ev: &Event, id: i64, exit: Exit, ms: i64, note: &[u8]) {
@@ -1484,7 +1489,7 @@ impl Agent {
             }
         }
         if self.eof && !self.has_pending() && self.notes.is_empty() {
-            self.emit(Action::Done { status: self.failed as i32 });
+            self.emit(Action::Done { status: self.status });
             self.done = true;
             return;
         }

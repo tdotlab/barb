@@ -79,9 +79,11 @@ pub(crate) enum Phase {
     Read,
     WriteCheck,
     WriteAsk,
+    WriteLook,
     WriteWrote,
     EditRead,
     EditAsk,
+    EditLook,
     EditWrote,
     BashAsk,
     BashRun,
@@ -100,6 +102,8 @@ pub(crate) struct Tc {
     flag: bool,
     n: i64,
     n2: i64,
+    /// What the file was when it was looked at ([`look`]).
+    look: u64,
 }
 
 impl Tc {
@@ -366,11 +370,13 @@ pub(crate) fn begin(g: &mut Agent) {
 pub(crate) fn event(g: &mut Agent, ev: &Event) {
     let r = match (g.tc.phase, *ev) {
         (Phase::Read, Event::File { status, data, note, .. }) => read_done(g, status, data, note),
-        (Phase::WriteCheck, Event::File { status, data: _, note, .. }) => write_checked(g, status, note),
-        (Phase::WriteAsk, Event::Answer { answer, .. }) => answered(g, answer, BIT_WRITE).map(|_| write_go(g)),
+        (Phase::WriteCheck, Event::File { status, data, note, .. }) => write_checked(g, status, data, note),
+        (Phase::WriteAsk, Event::Answer { answer, .. }) => answered(g, answer, BIT_WRITE).map(|_| look_again(g, Phase::WriteLook)),
+        (Phase::WriteLook, Event::File { status, data, .. }) => unchanged(g, status, data).map(|_| write_go(g)),
         (Phase::WriteWrote, Event::File { status, note, .. }) => write_wrote(g, status, note),
         (Phase::EditRead, Event::File { status, data, note, .. }) => edit_read(g, status, data, note),
-        (Phase::EditAsk, Event::Answer { answer, .. }) => answered(g, answer, BIT_EDIT).map(|_| edit_go(g)),
+        (Phase::EditAsk, Event::Answer { answer, .. }) => answered(g, answer, BIT_EDIT).map(|_| look_again(g, Phase::EditLook)),
+        (Phase::EditLook, Event::File { status, data, .. }) => unchanged(g, status, data).map(|_| edit_go(g)),
         (Phase::EditWrote, Event::File { status, note, .. }) => edit_wrote(g, status, note),
         (Phase::BashAsk, Event::Answer { answer, .. }) => answered(g, answer, BIT_BASH).and_then(|_| bash_go(g)),
         (Phase::BashRun, Event::Proc { exit, out, note, .. }) => bash_done(g, exit, out, note),
@@ -378,6 +384,48 @@ pub(crate) fn event(g: &mut Agent, ev: &Event) {
     };
     if let Err(m) = r {
         g.finish_call(m, true, None);
+    }
+}
+
+/// FNV-1a: enough to notice an edit, and nobody gains by forging one.
+fn sum(s: &[u8]) -> u64 {
+    s.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// What a look at the file found, to compare with another: its sum, or what kind of nothing it was.
+fn look(status: Fs, data: &[u8]) -> u64 {
+    if status == Fs::Ok {
+        sum(data)
+    } else {
+        status as u64
+    }
+}
+
+/// The file is not what it was when the model last saw it (or when the user was asked).
+fn changed(path: &[u8], since: &str) -> Bytes {
+    cat!(
+        path,
+        " has changed since ",
+        since,
+        " (the user or a command did it), so nothing was written. Read it again, so you do not undo a change you have not seen."
+    )
+}
+
+/// The user has said yes, which may have taken a while: look at the file again before replacing it.
+fn look_again(g: &mut Agent, next: Phase) {
+    let id = g.new_id();
+    g.tc.op = id;
+    g.tc.phase = next;
+    let path = g.tc.path.clone();
+    g.emit(Action::Read { id, path });
+}
+
+/// The second look: the file must be as it was when the user was asked.
+fn unchanged(g: &Agent, status: Fs, data: &[u8]) -> R {
+    if look(status, data) == g.tc.look {
+        Ok(())
+    } else {
+        Err(changed(&g.tc.path, "the user was asked"))
     }
 }
 
@@ -402,7 +450,7 @@ fn read_done(g: &mut Agent, status: Fs, d: &[u8], note: &[u8]) -> R {
     if status != Fs::Ok {
         return Err(fs_fail("read", &path, status, note));
     }
-    g.seen_add(&path);
+    g.seen_add(&path, sum(d));
     if d[..d.len().min(8192)].contains(&0) {
         return Err(cat!(
             path,
@@ -482,22 +530,23 @@ fn write_begin(g: &mut Agent, input: &[u8]) -> R {
     Ok(())
 }
 
-fn write_checked(g: &mut Agent, status: Fs, note: &[u8]) -> R {
+fn write_checked(g: &mut Agent, status: Fs, data: &[u8], note: &[u8]) -> R {
     let path = &g.tc.path;
-    let seen = g.seen_has(path);
-    let exists = match status {
-        Fs::Ok if !seen => {
+    let now = look(status, data);
+    let exists = match (status, g.seen_get(path)) {
+        (Fs::Ok, None) => {
             return Err(cat!(
                 path,
                 " already exists and you have not read it in this session. Read it first, so you do not overwrite something you have not seen, or use edit_file for a targeted change."
             ))
         }
-        Fs::Ok => true,
-        Fs::NotFound => false,
-        Fs::TooBig if seen => true,
+        (Fs::Ok, Some(then)) if then != now => return Err(changed(path, "you last read it")),
+        (Fs::Ok, _) => true,
+        (Fs::NotFound, _) => false,
         _ => return Err(fs_fail("write", path, status, note)),
     };
     g.tc.flag = exists;
+    g.tc.look = now;
     if needs_ask(g, BIT_WRITE) {
         let t = &g.tc;
         let mut d = cat!(if exists { "overwrite " } else { "create " }, t.path, " (", t.data.len(), " bytes)\n");
@@ -523,10 +572,10 @@ fn write_wrote(g: &mut Agent, status: Fs, note: &[u8]) -> R {
         return Err(fs_fail("write", &t.path, status, note));
     }
     let r = cat!(if t.flag { "Replaced " } else { "Created " }, t.path, " (", t.data.len(), " bytes).");
-    let sum: &[u8] = if t.flag { b"replaced" } else { b"created" };
-    let path = t.path.clone();
-    g.seen_add(&path);
-    g.finish_call(r, false, Some(sum));
+    let short: &[u8] = if t.flag { b"replaced" } else { b"created" };
+    let (path, now) = (t.path.clone(), sum(&t.data));
+    g.seen_add(&path, now);
+    g.finish_call(r, false, Some(short));
     Ok(())
 }
 
@@ -564,7 +613,7 @@ fn edit_read(g: &mut Agent, status: Fs, file: &[u8], note: &[u8]) -> R {
     if status != Fs::Ok {
         return Err(fs_fail("edit", &t.path, status, note));
     }
-    if !g.seen_has(&t.path) {
+    if g.seen_get(&t.path).is_none() {
         return Err(cat!(
             "You have not read ",
             t.path,
@@ -640,6 +689,7 @@ fn edit_read(g: &mut Agent, status: Fs, file: &[u8], note: &[u8]) -> R {
         preview(&mut d, "+ ", news, 6);
         let t = &mut g.tc;
         t.data = out;
+        t.look = sum(file);
         t.n = done as i64;
         t.n2 = n2;
         ask(g, d, Phase::EditAsk);
@@ -647,6 +697,7 @@ fn edit_read(g: &mut Agent, status: Fs, file: &[u8], note: &[u8]) -> R {
     }
     let t = &mut g.tc;
     t.data = out;
+    t.look = sum(file);
     t.n = done as i64;
     t.n2 = n2;
     edit_go(g);
@@ -678,6 +729,12 @@ fn edit_wrote(g: &mut Agent, status: Fs, note: &[u8]) -> R {
     let n2 = t.n2 as u64;
     let from = if n2 > 2 { n2 - 2 } else { 1 };
     snippet(&mut b, &t.data, from, n2 + added.saturating_sub(1) + 2);
+    // If someone else changed the file since the model read it, the edit went in beside their
+    // change, but the model still has not seen it: write_file must not replace it.
+    if g.seen_get(&t.path) == Some(t.look) {
+        let (path, now) = (t.path.clone(), sum(&t.data));
+        g.seen_add(&path, now);
+    }
     g.finish_call(b, false, Some(b"edited"));
     Ok(())
 }

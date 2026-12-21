@@ -728,6 +728,9 @@ pub fn main() -> i32 {
     // Take the key out of the environment: every command the model runs inherits it otherwise,
     // and `echo $ANTHROPIC_API_KEY` would show it. Only the platform layer holds it from here.
     let key = std::env::var_os("ANTHROPIC_API_KEY").map(bytes).unwrap_or_default();
+    // remove_var only forgets where the value is; /proc/PID/environ would still show it, so it is
+    // wiped where it lies.
+    sys::wipe_env(c"ANTHROPIC_API_KEY");
     std::env::remove_var("ANTHROPIC_API_KEY");
     if key.is_empty() {
         write_all(2, b"barb: ANTHROPIC_API_KEY is not set.\n");

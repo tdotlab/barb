@@ -154,6 +154,73 @@ static void test_write(void) {
     w_free(w);
 }
 
+// A file someone changed after the model read it is not replaced: their change would be lost.
+static void test_changed_underneath(void) {
+    world_t* w = w_new(1);
+    w_put_file(w, "f.txt", "one\ntwo\n");
+    w_reply_tools(w, TOOL("r1", "read_file", J({"path":"f.txt"})));
+    w_reply_text(w, "read it");
+    w_input(w, "read f.txt");
+    w_put_file(w, "f.txt", "one\ntwo\nmine\n");             // the user, in their editor
+    w_reply_tools(w, TOOL("w1", "write_file", J({"path":"f.txt","content":"theirs\n"})));
+    // An edit is made to the file as it is now, so it keeps the user's line; but the model has
+    // still not seen that line, so it may not replace the whole file after it either.
+    w_reply_tools(w, TOOL("e1", "edit_file", J({"path":"f.txt","old_string":"one","new_string":"ONE"})) ","
+                     TOOL("w2", "write_file", J({"path":"f.txt","content":"theirs\n"})));
+    w_reply_tools(w, TOOL("r2", "read_file", J({"path":"f.txt"})) ","
+                     TOOL("w3", "write_file", J({"path":"f.txt","content":"theirs\n"})) ","
+                     TOOL("e2", "edit_file", J({"path":"f.txt","old_string":"theirs","new_string":"ours"})) ","
+                     TOOL("w4", "write_file", J({"path":"f.txt","content":"done\n"})));
+    w_reply_text(w, "ok");
+    w_input(w, "now rewrite it");
+    int err = 0;
+    char* r = w_result(w, "w1", &err);
+    CHECK(r && err && strstr(r, "f.txt has changed since you last read it") && strstr(r, "Read it again"));
+    free(r);
+    CHECK_RESULT_HAS(w, "e1", "Edited f.txt");
+    CHECK_RESULT_HAS(w, "w2", "f.txt has changed since you last read it");
+    CHECK_RESULT(w, "w3", "Replaced f.txt (7 bytes).");       // read again, so it may
+    CHECK_RESULT(w, "w4", "Replaced f.txt (5 bytes).");       // its own writes and edits are no surprise
+    CHECK_STR(str_z(w_file(w, "f.txt")), "done\n");
+    w_free(w);
+
+    // Changed while the question was on the screen: the yes was to something else.
+    static const char* const calls[] = {
+        TOOL("c", "write_file", J({"path":"f.txt","content":"theirs\n"})),
+        TOOL("c", "edit_file", J({"path":"f.txt","old_string":"one","new_string":"ONE"})),
+        TOOL("c", "write_file", J({"path":"new.txt","content":"theirs\n"})),
+    };
+    for (int i = 0; i < 3; i++) {
+        const char* path = i == 2 ? "new.txt" : "f.txt";
+        w = w_new(0);
+        w_put_file(w, "f.txt", "one\n");
+        w_reply_tools(w, TOOL("r", "read_file", J({"path":"f.txt"})));
+        w_reply_tools(w, calls[i]);
+        w_reply_text(w, "ok");
+        w_input(w, "go");
+        CHECK_INT(w->nasks, 1);
+        w_put_file(w, path, "one\nmine\n");
+        w_event(w, EV_ANSWER, w_last_op(w, ACT_ASK), ANS_YES, 0, 0);
+        CHECK_RESULT_HAS(w, "c", "has changed since the user was asked");
+        CHECK_STR(str_z(w_file(w, path)), "one\nmine\n");
+        w_free(w);
+    }
+}
+
+// The API refuses a request with a blank text block or a tool input that is not an object, and
+// would go on refusing it: neither may stay in the conversation (check_body looks at every one).
+static void test_replies_the_api_would_refuse(void) {
+    world_t* w = w_new(1);
+    w_reply_tools(w, "{\"type\":\"text\",\"text\":\" \\n\\t\"}," TOOL("t1", "bash", "\"ls\"") "," TOOL("t2", "bash", "[1]"));
+    w_reply_text(w, "ok");
+    w_input(w, "go");
+    CHECK_INT(w->nbodies, 2);
+    CHECK_RESULT_HAS(w, "t1", "The tool input must be a JSON object");
+    CHECK_RESULT_HAS(w, "t2", "The tool input must be a JSON object");
+    CHECK(strstr(w->bodies[1], "\"input\":{}") != 0);
+    w_free(w);
+}
+
 static void test_permissions(void) {
     // Asking: yes, no, and yes-always.
     world_t* w = w_new(0);
@@ -472,6 +539,8 @@ static void test_interrupts(void) {
     CHECK_INT(w->nbodies, 2);
     CHECK_RESULT_HAS(w, "b1", "Interrupted by the user");
     CHECK_RESULT_HAS(w, "b2", "Not run: the user interrupted");
+    w_event(w, EV_EOF, 0, 0, 0, 0);
+    CHECK(w->done && w->exit_code == 0);              // the interrupted work was followed by an answer
     t = w_last_user_text(w);
     CHECK_STR(str_z(t), "never mind, do this instead");
     free(t);
@@ -487,6 +556,8 @@ static void test_interrupts(void) {
     CHECK(w_op(w, q)->cancelled);
     w_event(w, EV_ANSWER, q, ANS_YES, 0, 0);          // too late: ignored, the command does not run
     CHECK_INT(w_last_op(w, ACT_SPAWN), 0);
+    w_event(w, EV_EOF, 0, 0, 0, 0);
+    CHECK(w->done && w->exit_code == 130);            // stopped and nothing after it: not a success
     w_free(w);
 
     // Twice at an idle prompt quits.
@@ -1848,6 +1919,8 @@ int main(void) {
     test_input_errors();
     test_edit();
     test_write();
+    test_changed_underneath();
+    test_replies_the_api_would_refuse();
     test_permissions();
     test_bash();
     test_bash_display();
