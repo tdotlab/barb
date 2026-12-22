@@ -194,6 +194,11 @@ pub const O_NONBLOCK: c_int = 0x4;
 
 pub const EBADF: i32 = 9;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type ModeT = u32;
+#[cfg(target_vendor = "apple")]
+type ModeT = u16;
+
 extern "C" {
     #[cfg_attr(all(target_vendor = "apple", target_arch = "x86_64"), link_name = "select$1050")]
     fn select(n: c_int, r: *mut FdSet, w: *mut FdSet, e: *mut FdSet, tv: *mut Timeval) -> c_int;
@@ -207,6 +212,8 @@ extern "C" {
     fn raise(sig: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn uname(buf: *mut u8) -> c_int;
+    fn umask(mask: ModeT) -> ModeT;
+    fn getenv(name: *const c_char) -> *mut c_char;
     fn localtime_r(t: *const time_t, tm: *mut Tm) -> *mut Tm;
     fn mkstemp(template: *mut c_char) -> c_int;
     fn close(fd: c_int) -> c_int;
@@ -345,6 +352,36 @@ pub fn kill_group(pid: i32, sig: c_int) {
     if pid > 0 {
         // SAFETY: kill with a negative pid signals the group; at worst it fails.
         unsafe { kill(-pid, sig) };
+    }
+}
+
+/// Whether anything of the process group is left (a zombie nobody has reaped counts).
+pub fn group_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks; with a negative pid, about the group.
+    pid > 0 && unsafe { kill(-pid, 0) } == 0
+}
+
+/// The permissions the user does not want new files to have.
+pub fn umask_now() -> u32 {
+    // SAFETY: umask cannot fail. The only way to ask is to set it, and it is put back at once.
+    unsafe {
+        let m = umask(0o077);
+        umask(m);
+        m as u32
+    }
+}
+
+/// Overwrite the value of an environment variable where it lies, for a secret that is then removed.
+pub fn wipe_env(name: &std::ffi::CStr) {
+    // SAFETY: getenv gives null or a NUL-terminated string in the process's own writable
+    // environment, and nothing beyond its NUL is written. Called at the start, before there is
+    // another thread that could read or change the environment.
+    unsafe {
+        let mut p = getenv(name.as_ptr());
+        while !p.is_null() && *p != 0 {
+            p.write_volatile(0);
+            p = p.add(1);
+        }
     }
 }
 

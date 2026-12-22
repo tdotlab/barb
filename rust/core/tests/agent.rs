@@ -234,7 +234,7 @@ impl World {
                 match &ty[..] {
                     b"text" => {
                         let text = get_str(blk, "text").expect("text");
-                        assert!(!text.is_empty(), "{ctx}: an empty text block: {bs}");
+                        assert!(!text.trim_ascii().is_empty(), "{ctx}: a blank text block: {bs}");
                         if !assistant {
                             seen_non_result = true;
                         }
@@ -242,7 +242,8 @@ impl World {
                     b"tool_use" => {
                         assert!(assistant, "{ctx}: tool_use from the user");
                         let id = get_str(blk, "id").expect("tool_use id");
-                        assert!(json::get(blk, "input").is_some(), "{ctx}: tool_use without input");
+                        let input = json::get(blk, "input").expect("input");
+                        assert_eq!(input[0], b'{', "{ctx}: a tool_use input that is not an object: {bs}");
                         pending.push((id, false));
                     }
                     b"tool_result" => {
@@ -724,6 +725,76 @@ fn write() {
     assert_eq!(w.result("w5"), "Replaced e.txt (5 bytes).");
 }
 
+/// A file someone changed after the model read it is not replaced: their change would be lost.
+#[test]
+fn changed_underneath() {
+    let mut w = World::new(true);
+    w.put("f.txt", "one\ntwo\n");
+    w.reply_tools(&[tool("r1", "read_file", r#"{"path":"f.txt"}"#)]);
+    w.reply_text("read it");
+    w.input("read f.txt");
+    w.put("f.txt", "one\ntwo\nmine\n"); // the user, in their editor
+    let rewrite = |id| tool(id, "write_file", r#"{"path":"f.txt","content":"theirs\n"}"#);
+    w.reply_tools(&[rewrite("w1")]);
+    // An edit is made to the file as it is now, so it keeps the user's line; but the model has
+    // still not seen that line, so it may not replace the whole file after it either.
+    w.reply_tools(&[
+        tool("e1", "edit_file", r#"{"path":"f.txt","old_string":"one","new_string":"ONE"}"#),
+        rewrite("w2"),
+    ]);
+    w.reply_tools(&[
+        tool("r2", "read_file", r#"{"path":"f.txt"}"#),
+        rewrite("w3"),
+        tool("e2", "edit_file", r#"{"path":"f.txt","old_string":"theirs","new_string":"ours"}"#),
+        tool("w4", "write_file", r#"{"path":"f.txt","content":"done\n"}"#),
+    ]);
+    w.reply_text("ok");
+    w.input("now rewrite it");
+    w.result_has("w1", "f.txt has changed since you last read it");
+    w.result_has("w1", "Read it again");
+    assert!(w.is_error("w1"));
+    w.result_has("e1", "Edited f.txt");
+    w.result_has("w2", "f.txt has changed since you last read it");
+    assert_eq!(w.result("w3"), "Replaced f.txt (7 bytes)."); // read again, so it may
+    assert_eq!(w.result("w4"), "Replaced f.txt (5 bytes)."); // its own writes and edits are no surprise
+    assert_eq!(w.file("f.txt").unwrap(), "done\n");
+
+    // Changed while the question was on the screen: the yes was to something else.
+    for (path, call) in [
+        ("f.txt", rewrite("c")),
+        ("f.txt", tool("c", "edit_file", r#"{"path":"f.txt","old_string":"one","new_string":"ONE"}"#)),
+        ("new.txt", tool("c", "write_file", r#"{"path":"new.txt","content":"theirs\n"}"#)),
+    ] {
+        let mut w = World::new(false);
+        w.put("f.txt", "one\n");
+        w.reply_tools(&[tool("r", "read_file", r#"{"path":"f.txt"}"#)]);
+        w.reply_tools(&[call]);
+        w.reply_text("ok");
+        w.input("go");
+        assert_eq!(w.asks.len(), 1);
+        w.put(path, "one\nmine\n");
+        let q = w.last_op(Kind::Ask);
+        w.answer(q, Answer::Yes);
+        w.result_has("c", "has changed since the user was asked");
+        assert_eq!(w.file(path).unwrap(), "one\nmine\n");
+    }
+}
+
+/// The API refuses a request with a blank text block or a tool input that is not an object, and
+/// would go on refusing it: neither may stay in the conversation (check_body looks at every one).
+#[test]
+fn replies_the_api_would_refuse() {
+    let mut w = World::new(true);
+    let blank = r#"{"type":"text","text":" \n\t"}"#.to_string();
+    w.reply_tools(&[blank, tool("t1", "bash", "\"ls\""), tool("t2", "bash", "[1]")]);
+    w.reply_text("ok");
+    w.input("go");
+    assert_eq!(w.bodies.len(), 2);
+    w.result_has("t1", "The tool input must be a JSON object");
+    w.result_has("t2", "The tool input must be a JSON object");
+    assert!(w.last_body().contains("\"input\":{}"));
+}
+
 #[test]
 fn permissions() {
     // Asking: yes, no, and yes-always.
@@ -1110,6 +1181,8 @@ fn interrupts() {
     w.result_has("b1", "Interrupted by the user");
     w.result_has("b2", "Not run: the user interrupted");
     assert_eq!(w.last_user_text(), "never mind, do this instead");
+    w.eof();
+    assert!(w.done && w.exit_code == 0, "the interrupted work was followed by an answer");
 
     // During a question to the user.
     let mut w = World::new(false);
@@ -1121,6 +1194,8 @@ fn interrupts() {
     assert!(w.op_of(q).cancelled);
     w.answer(q, Answer::Yes); // too late: ignored, the command does not run
     assert_eq!(w.last_op(Kind::Spawn), 0);
+    w.eof();
+    assert!(w.done && w.exit_code == 130, "stopped and nothing after it: not a success");
 
     // Twice at an idle prompt quits.
     let mut w = World::new(true);

@@ -28,8 +28,12 @@ msg_t* tr_user_msg(arena_t* a, transcript_t* t) {
     return tr_new_msg(a, t, 0);
 }
 
+// The API refuses a text block with nothing but white space in it, and with it the whole request
+// (models do send them, around their tool calls). In a transcript it would fail every one after.
+static int blank(str_t text) { return str_trim(text).n == 0; }
+
 int tr_add_text(arena_t* a, msg_t* m, str_t text) {
-    if (text.n == 0) return 1;
+    if (blank(text)) return 1;
     block_t* b = block_new(a, BK_TEXT);
     if (!b) return 0;
     b->text = str_dup(a, text);
@@ -42,7 +46,7 @@ int tr_add_text(arena_t* a, msg_t* m, str_t text) {
 
 static int emittable(const block_t* b) {
     switch (b->kind) {
-    case BK_TEXT: return b->text.n > 0;
+    case BK_TEXT: return !blank(b->text);
     case BK_TOOL_USE: case BK_TOOL_RESULT: return 1;
     case BK_RAW: return json_valid(b->text);
     }
@@ -69,7 +73,8 @@ static void emit_block(jw_t* w, const block_t* b, int cache) {
         jw_key(w, "type"); jw_strz(w, "tool_use");
         jw_key(w, "id"); jw_str(w, b->id);
         jw_key(w, "name"); jw_str(w, b->name);
-        jw_key(w, "input"); jw_raw(w, b->input.n ? b->input : str_z("{}"));
+        // Only an object may go back, whatever came (the call itself was answered with an error).
+        jw_key(w, "input"); jw_raw(w, str_starts(str_trim(b->input), str_z("{")) ? b->input : str_z("{}"));
         break;
     case BK_TOOL_RESULT:
         jw_key(w, "type"); jw_strz(w, "tool_result");
@@ -142,6 +147,21 @@ int api_request(sb_t* out, const api_cfg_t* cfg, const transcript_t* t) {
     write_messages(&w, t, last_block);
     jw_obj_end(&w);
     return !out->failed && !w.bad;
+}
+
+// The host is what is left without a user, a port and a path: "localhost.example.com" is someone
+// else's machine, and so is "localhost@example.com".
+int api_base_exposed(const char* base) {
+    str_t s = str_z(base);
+    if (!str_starts(s, str_z("http://"))) return 0;
+    size_t from = 7, end = 7;
+    while (end < s.n && s.p[end] != '/' && s.p[end] != '?' && s.p[end] != '#') end++;
+    for (size_t i = from; i < end; i++) if (s.p[i] == '@') from = i + 1;
+    size_t to = from;
+    if (to < end && s.p[to] == '[') { while (to < end && s.p[to] != ']') to++; if (to < end) to++; }
+    else while (to < end && s.p[to] != ':') to++;
+    str_t host = str_of(s.p + from, to - from);
+    return !str_eqz(host, "localhost") && !str_eqz(host, "127.0.0.1") && !str_eqz(host, "[::1]");
 }
 
 // ---- copies and repairs ----

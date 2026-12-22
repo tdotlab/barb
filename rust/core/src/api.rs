@@ -6,7 +6,8 @@
 //!
 //! - after an assistant message with tool_use blocks, the next user message starts with a
 //!   tool_result for every one of them, in any order;
-//! - no empty text blocks and no empty messages (the builder drops them);
+//! - no text blocks that are empty or all white space, and no empty messages (the builder drops
+//!   them), and the input of a tool_use is an object;
 //! - consecutive messages of one role are fine (the API merges them), but the agent adds to the
 //!   last user message instead of starting another;
 //! - blocks the core does not know (thinking, and whatever comes next) are kept as raw JSON and
@@ -14,6 +15,7 @@
 //!   unchanged.
 
 use crate::json::{self, Reader, Tok, Writer};
+use crate::text;
 use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,10 +27,16 @@ pub enum Block {
     Raw(Vec<u8>),
 }
 
+// The API refuses a text block with nothing but white space in it, and with it the whole request
+// (models do send them, around their tool calls). In a transcript it would fail every one after.
+fn blank(t: &[u8]) -> bool {
+    text::trim(t).is_empty()
+}
+
 impl Block {
     fn emittable(&self) -> bool {
         match self {
-            Block::Text(t) => !t.is_empty(),
+            Block::Text(t) => !blank(t),
             Block::ToolUse { .. } | Block::ToolResult { .. } => true,
             Block::Raw(j) => json::valid(j),
         }
@@ -42,9 +50,9 @@ pub struct Msg {
 }
 
 impl Msg {
-    /// Add text; empty text is skipped.
+    /// Add text; blank text is skipped.
     pub fn add_text(&mut self, text: &[u8]) {
-        if !text.is_empty() {
+        if !blank(text) {
             self.blocks.push(Block::Text(text.to_vec()));
         }
     }
@@ -117,7 +125,8 @@ fn emit_block(w: &mut Writer, b: &Block, cache: bool) {
             w.key("name");
             w.str(name);
             w.key("input");
-            w.raw(if input.is_empty() { b"{}" } else { input });
+            // Only an object may go back, whatever came (the call itself was answered with an error).
+            w.raw(if text::trim(input).first() == Some(&b'{') { input } else { b"{}" });
             w.obj_end();
         }
         Block::ToolResult { id, content, is_error } => {

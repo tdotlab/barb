@@ -161,13 +161,13 @@ static void check_body(const char* body) {
             if (str_eqz(type, "text")) {
                 str_t text = str_of(0, 0);
                 CHECK(json_get(blk, "text", &v) && json_as_str(&a, v, &text));
-                CHECK(text.n > 0);                    // no empty text blocks
+                CHECK(str_trim(text).n > 0);          // no blank text blocks
                 if (!assistant) seen_non_result = 1;
             } else if (str_eqz(type, "tool_use")) {
                 str_t id = str_of(0, 0);
                 CHECK(assistant);
                 CHECK(json_get(blk, "id", &v) && json_as_str(&a, v, &id));
-                CHECK(json_get(blk, "input", &v));
+                CHECK(json_get(blk, "input", &v) && v.p[0] == '{');
                 if (npending < 16 && id.n < 64) { memcpy(pending[npending], id.p, id.n); pending[npending][id.n] = 0; npending++; }
             } else if (str_eqz(type, "tool_result")) {
                 str_t id = str_of(0, 0);

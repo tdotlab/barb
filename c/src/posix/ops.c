@@ -130,7 +130,7 @@ static void proc_add(op_t* o, const char* p, size_t n) {
 static char* proc_output(op_t* o, size_t* len) {
     size_t head = o->head.n;
     uint64_t rest = o->total - head;
-    size_t tail = rest > TAIL_KEEP ? TAIL_KEEP : (size_t)rest;
+    size_t tail = !o->ring ? 0 : rest > TAIL_KEEP ? TAIL_KEEP : (size_t)rest;   // no ring: no memory for one
     uint64_t dropped = rest - tail;
     char note[80] = "";
     if (dropped) snprintf(note, sizeof note, "\n[... %llu bytes of output dropped here ...]\n", (unsigned long long)dropped);
@@ -205,7 +205,7 @@ void ops_spawn(int64_t id, str_t cmd, int64_t timeout_ms, int bg, str_t log) {
     if (bg) {
         char* lp = strndup(log.p, log.n);
         mkdir_p(lp);
-        int fd = open(lp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = open(lp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (fd < 0) {
             char why[256];
             snprintf(why, sizeof why, "cannot open the log file %s: %s", lp, strerror(errno));
@@ -325,6 +325,9 @@ static void file_event(int64_t id, int status, const char* note, const char* dat
     deliver(&e);
 }
 
+// A pipe, a device or a socket: reading one may never end, and replacing one loses it.
+#define NOT_A_FILE "it is not a regular file (a pipe, a device or a socket)"
+
 static int fs_status(int err) {
     if (err == ENOENT || err == ENOTDIR) return FS_NOTFOUND;
     if (err == EACCES || err == EPERM) return FS_DENIED;
@@ -332,13 +335,15 @@ static int fs_status(int err) {
     return FS_ERROR;
 }
 
+// O_NONBLOCK: opening a named pipe waits for someone to write to it, and no Ctrl-C ends that wait.
 void ops_read(int64_t id, str_t path) {
-    int fd = open(path.p, O_RDONLY);
+    int fd = open(path.p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { file_event(id, fs_status(errno), strerror(errno), 0, 0); return; }
     struct stat st;
     if (fstat(fd, &st) < 0) { file_event(id, FS_ERROR, strerror(errno), 0, 0); close(fd); return; }
     if (S_ISDIR(st.st_mode)) { file_event(id, FS_ISDIR, 0, 0, 0); close(fd); return; }
-    if (S_ISREG(st.st_mode) && st.st_size > READ_LIMIT) {
+    if (!S_ISREG(st.st_mode)) { file_event(id, FS_ERROR, NOT_A_FILE, 0, 0); close(fd); return; }
+    if (st.st_size > READ_LIMIT) {
         char note[96];
         snprintf(note, sizeof note, "%lld bytes, the limit is %d", (long long)st.st_size, READ_LIMIT);
         file_event(id, FS_TOOBIG, note, 0, 0);
@@ -365,12 +370,17 @@ void ops_read(int64_t id, str_t path) {
 void ops_write(int64_t id, str_t path, str_t data) {
     char target[PATH_MAX];
     if (!realpath(path.p, target)) snprintf(target, sizeof target, "%s", path.p);
+    struct stat st;
+    int there = stat(target, &st) == 0;
+    if (there && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) { file_event(id, FS_ERROR, NOT_A_FILE, 0, 0); return; }
     mkdir_p(target);
     char tmp[PATH_MAX + 32];
     snprintf(tmp, sizeof tmp, "%s.barb-tmp-%d", target, (int)getpid());
-    struct stat st;
-    mode_t mode = stat(target, &st) == 0 ? (st.st_mode & 07777) : 0644;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    mode_t mask = umask(077);         // the only way to ask is to set it
+    umask(mask);
+    mode_t mode = there ? (st.st_mode & 07777) : (0666 & ~mask);
+    unlink(tmp);                      // one that a dead barb with this process id left
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) { file_event(id, fs_status(errno), strerror(errno), 0, 0); return; }
     size_t off = 0;
     int err = 0;
@@ -391,7 +401,14 @@ void ops_write(int64_t id, str_t path, str_t data) {
 
 void ops_timer(int64_t id, int64_t ms) {
     op_t* o = alloc_op(K_TIMER, id);
-    if (!o) return;
+    if (!o) {                         // no room: early is better than never, which would hang a retry
+        ev_t e;
+        memset(&e, 0, sizeof e);
+        e.kind = EV_TIMER;
+        e.id = id;
+        deliver(&e);
+        return;
+    }
     o->deadline = now_ms() + (ms > 0 ? ms : 0);
 }
 
@@ -569,8 +586,10 @@ void ops_service(const struct pollfd* fds) {
         }
         if (o->exited) {
             // Anything the command left running (a server it started) is no longer wanted
-            // unless this is a background task, which owns its group until it ends.
-            if (!o->bg) kill_group(o, SIGKILL);
+            // unless this is a background task, which owns its group until it ends. When that is
+            // told to stop, what it started has the same grace as the task itself.
+            if (o->bg && o->cancelled && now < o->kill_at && kill(-o->pid, 0) == 0) continue;
+            if (!o->bg || o->cancelled) kill_group(o, SIGKILL);
             finish(o);
         }
     }

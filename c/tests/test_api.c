@@ -57,7 +57,11 @@ static void test_request(void) {
     transcript_t t2 = { 0, 0 };
     msg_t* e = tr_user_msg(&a, &t2);
     CHECK(tr_add_text(&a, e, str_z("")));            // skipped at insertion
-    block_t* eb = block_new(&a, BK_TEXT);            // forced in by hand: skipped at build
+    CHECK(tr_add_text(&a, e, str_z(" \n\t")));        // and so is white space alone
+    CHECK(!e->first);
+    msg_add(e, block_new(&a, BK_TEXT));              // forced in by hand: skipped at build
+    block_t* eb = block_new(&a, BK_TEXT);
+    eb->text = str_z("\n\n");
     msg_add(e, eb);
     msg_t* u2 = tr_new_msg(&a, &t2, 1);
     CHECK(tr_add_text(&a, u2, str_z("only this")));
@@ -370,7 +374,18 @@ static void test_session_names(void) {
     CHECK_INT(mem_live, 0);
 }
 
+// Which base URLs would show the key to the network.
+static void test_base_exposed(void) {
+    static const char* const safe[] = { "https://api.example.com", "http://localhost", "http://localhost:8080", "http://localhost/v1",
+        "http://127.0.0.1:9", "http://[::1]:80/x", "http://me:pw@localhost:1" };
+    static const char* const exposed[] = { "http://api.example.com", "http://localhost.evil.com", "http://localhost@evil.com",
+        "http://127.0.0.1.evil.com:80", "http://localhostess", "http://[::1", "http://[::2]", "http://a@localhost@evil.com/@localhost" };
+    for (size_t i = 0; i < sizeof safe / sizeof safe[0]; i++) CHECK_INT(api_base_exposed(safe[i]), 0);
+    for (size_t i = 0; i < sizeof exposed / sizeof exposed[0]; i++) CHECK_INT(api_base_exposed(exposed[i]), 1);
+}
+
 int main(void) {
+    test_base_exposed();
     test_request();
     test_reply();
     test_oom();

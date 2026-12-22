@@ -69,8 +69,10 @@ fn request() {
     let mut t2 = Transcript::default();
     let e = t2.user_msg();
     e.add_text(b""); // skipped at insertion
+    e.add_text(b" \n\t"); // and so is white space alone
     assert!(e.blocks.is_empty());
     e.blocks.push(Block::Text(vec![])); // forced in by hand: skipped at build
+    e.blocks.push(Block::Text(b"\n\n".to_vec()));
     let mut a = Msg { assistant: true, blocks: vec![] };
     a.add_text(b"only this");
     t2.msgs.push(a);

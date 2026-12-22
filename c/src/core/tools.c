@@ -290,13 +290,36 @@ static uint64_t count_lines(str_t s) {
     return n;
 }
 
+// The file is not what it was when the model last saw it (or when the user was asked).
+static void changed_fail(agent_t* g, str_t path, const char* since) {
+    sb_t b;
+    sb_init(&b, &g->tmp);
+    sb_puts(&b, path);
+    sb_putz(&b, " has changed since ");
+    sb_putz(&b, since);
+    sb_putz(&b, " (the user or a command did it), so nothing was written. Read it again, so you do not undo a change you have not seen.");
+    fail_sb(g, &b);
+}
+
+// The user has said yes, which may have taken a while: look at the file again before replacing it.
+static void look_again(agent_t* g, int next_phase) {
+    act_t* a = emit_op(g, ACT_READ, g->tc.path, str_of(0, 0), str_of(0, 0));
+    a->id = g->tc.op = new_id(g);
+    g->tc.phase = next_phase;
+}
+
+// What a look at the file found, to compare with another: its sum, or what kind of nothing it was.
+static uint64_t look_sum(const ev_t* ev) {
+    return ev->status == FS_OK ? seen_sum(ev->data) : (uint64_t)ev->status;
+}
+
 // ---- read_file ----
 
 static void read_done(agent_t* g, call_t* c, const ev_t* ev) {
     (void)c;
     if (ev->status != FS_OK) { fs_fail(g, "read", g->tc.path, ev); return; }
     str_t d = ev->data;
-    seen_add(g, g->tc.path);
+    seen_add(g, g->tc.path, seen_sum(d));
     size_t probe = d.n < 8192 ? d.n : 8192;
     if (memchr(d.p, 0, probe)) {
         sb_t b;
@@ -398,7 +421,7 @@ static void t_read(agent_t* g, call_t* c, const ev_t* ev) {
 
 // ---- write_file ----
 
-enum { W_CHECKED = 1, W_ASKED, W_WROTE };
+enum { W_CHECKED = 1, W_ASKED, W_LOOKED, W_WROTE };
 
 static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
     tc_t* t = &g->tc;
@@ -426,10 +449,11 @@ static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
     switch (t->phase) {
     case W_CHECKED: {
         t->flag = 0;  // does it exist
+        t->sum = look_sum(ev);
         if (ev->status == FS_OK) {
             t->flag = 1;
-            t->n = (int64_t)ev->data.n;
-            if (!seen_has(g, t->path)) {
+            const seen_t* seen = seen_get(g, t->path);
+            if (!seen) {
                 sb_t b;
                 sb_init(&b, &g->tmp);
                 sb_puts(&b, t->path);
@@ -437,15 +461,10 @@ static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
                 fail_sb(g, &b);
                 return;
             }
-        } else if (ev->status == FS_ISDIR) {
+            if (seen->sum != t->sum) { changed_fail(g, t->path, "you last read it"); return; }
+        } else if (ev->status != FS_NOTFOUND) {
             fs_fail(g, "write", t->path, ev);
             return;
-        } else if (ev->status != FS_NOTFOUND && ev->status != FS_TOOBIG) {
-            fs_fail(g, "write", t->path, ev);
-            return;
-        } else if (ev->status == FS_TOOBIG) {
-            t->flag = 1;
-            if (!seen_has(g, t->path)) { fs_fail(g, "write", t->path, ev); return; }
         }
         if (needs_ask(g, BIT_WRITE)) {
             sb_t d;
@@ -463,7 +482,13 @@ static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
     }
     /* fallthrough */
     case W_ASKED:
-        if (t->phase == W_ASKED && !answered(g, ev, BIT_WRITE)) return;
+        if (t->phase == W_ASKED) {
+            if (answered(g, ev, BIT_WRITE)) look_again(g, W_LOOKED);
+            return;
+        }
+        /* fallthrough */
+    case W_LOOKED:
+        if (t->phase == W_LOOKED && look_sum(ev) != t->sum) { changed_fail(g, t->path, "the user was asked"); return; }
         {
             act_t* a = emit_op(g, ACT_WRITE, t->path, t->data, str_of(0, 0));
             a->id = t->op = new_id(g);
@@ -472,7 +497,7 @@ static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
         return;
     case W_WROTE: {
         if (ev->status != FS_OK) { fs_fail(g, "write", t->path, ev); return; }
-        seen_add(g, t->path);
+        seen_add(g, t->path, seen_sum(t->data));
         sb_t b;
         sb_init(&b, &g->tmp);
         sb_putz(&b, t->flag ? "Replaced " : "Created ");
@@ -488,7 +513,7 @@ static void t_write(agent_t* g, call_t* c, const ev_t* ev) {
 
 // ---- edit_file ----
 
-enum { E_READ = 1, E_ASKED, E_WROTE };
+enum { E_READ = 1, E_ASKED, E_LOOKED, E_WROTE };
 
 static uint64_t line_at(str_t s, size_t off) {
     uint64_t n = 1;
@@ -556,7 +581,7 @@ static void t_edit(agent_t* g, call_t* c, const ev_t* ev) {
             }
             return;
         }
-        if (!seen_has(g, t->path)) {
+        if (!seen_get(g, t->path)) {
             sb_t b;
             sb_init(&b, &g->tmp);
             sb_putz(&b, "You have not read ");
@@ -631,6 +656,7 @@ static void t_edit(agent_t* g, call_t* c, const ev_t* ev) {
         str_t result = sb_str(&out);
         if (!result.p) { fail(g, "Out of memory while editing."); return; }
         t->data = result;
+        t->sum = look_sum(ev);
         t->n = (int64_t)done;
         t->n2 = (int64_t)line_at(result, new_first);
         (void)first_at;
@@ -651,7 +677,13 @@ static void t_edit(agent_t* g, call_t* c, const ev_t* ev) {
     }
     /* fallthrough */
     case E_ASKED:
-        if (ev->kind == EV_ANSWER && !answered(g, ev, BIT_EDIT)) return;
+        if (ev->kind == EV_ANSWER) {
+            if (answered(g, ev, BIT_EDIT)) look_again(g, E_LOOKED);
+            return;
+        }
+        /* fallthrough */
+    case E_LOOKED:
+        if (t->phase == E_LOOKED && look_sum(ev) != t->sum) { changed_fail(g, t->path, "the user was asked"); return; }
         {
             act_t* a = emit_op(g, ACT_WRITE, t->path, t->data, str_of(0, 0));
             a->id = t->op = new_id(g);
@@ -660,6 +692,10 @@ static void t_edit(agent_t* g, call_t* c, const ev_t* ev) {
         return;
     case E_WROTE: {
         if (ev->status != FS_OK) { fs_fail(g, "write", t->path, ev); return; }
+        // If someone else changed the file since the model read it, the edit went in beside their
+        // change, but the model still has not seen it: write_file must not replace it.
+        const seen_t* seen = seen_get(g, t->path);
+        if (seen && seen->sum == t->sum) seen_add(g, t->path, seen_sum(t->data));
         sb_t b;
         sb_init(&b, &g->tmp);
         sb_putz(&b, "Edited ");

@@ -850,10 +850,8 @@ impl Ops {
 
     // ---- timers and the rest ----
 
+    /// (There is always room for a timer: one that never fired would hang a retry.)
     pub fn timer(&mut self, id: i64, ms: i64) {
-        if self.full() {
-            return;
-        }
         let mut o = Op::new(Kind::Timer, id);
         o.deadline = now() + ms.max(0);
         self.ops.push(o);

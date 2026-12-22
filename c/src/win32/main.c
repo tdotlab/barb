@@ -20,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 #include "../core/agent.h"
+#include "../core/api.h"
 #include "../core/compact.h"
 #include "../ui/screen.h"
 #include "ops.h"
@@ -908,8 +909,7 @@ int wmain(int argc, wchar_t** wargv) {
     if (!base) return 1;
     size_t bl = strlen(base);
     while (bl && base[bl - 1] == '/') base[--bl] = 0;
-    if (!strncmp(base, "http://", 7) && strncmp(base + 7, "127.0.0.1", 9) &&
-        strncmp(base + 7, "localhost", 9) && strncmp(base + 7, "[::1]", 5))
+    if (api_base_exposed(base))
         errz("barb: warning: ANTHROPIC_BASE_URL is plain http, so your API key will cross the network unencrypted.\n");
 
     wchar_t wcwd[32768];

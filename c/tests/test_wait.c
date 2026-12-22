@@ -1,10 +1,13 @@
 // Tests for ops_wait (src/posix/ops.c): the main loop's wait, which is select(2) behind poll(2)'s
 // interface because Apple's poll() cannot watch a terminal. It must report exactly what poll would
 // for the cases the loop uses: readable, not readable, end of file, a timeout, and no timeout.
+// Then what ops.c does with files and timers when things are not as usual.
 #include "check.h"
 #include "../src/posix/ops.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -112,10 +115,91 @@ static void test_odd_descriptors(void) {
     close(a[0]); close(a[1]);
 }
 
+// ---- files and timers ----
+
+static ev_t got;
+static int ngot;
+static char got_note[200];
+static void on_event(const ev_t* e) {
+    got = *e;
+    snprintf(got_note, sizeof got_note, "%.*s", (int)e->note.n, e->note.p ? e->note.p : "");
+    ngot++;
+}
+
+static int mode_of(const char* p) { struct stat st; return stat(p, &st) == 0 ? (int)(st.st_mode & 07777) : -1; }
+
+static void test_writes(void) {
+    char d[] = "/tmp/barb-test-XXXXXX";
+    CHECK(mkdtemp(d) != 0);
+    CHECK(chdir(d) == 0);
+    str_t x = str_z("x");
+    umask(022);
+    ops_write(1, str_z("sub/new.txt"), x);
+    CHECK_INT(got.status, FS_OK);
+    CHECK_INT(mode_of("sub/new.txt"), 0644);
+    CHECK(chmod("sub/new.txt", 0751) == 0 && symlink("sub/new.txt", "link") == 0);
+    ops_write(2, str_z("link"), str_z("through"));      // the link stays, and the mode
+    struct stat st;
+    CHECK(lstat("link", &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(stat("sub/new.txt", &st) == 0 && st.st_size == 7);
+    CHECK_INT(mode_of("sub/new.txt"), 0751);
+    CHECK(mkfifo("pipe", 0600) == 0);                   // a pipe is not turned into a file
+    ops_write(3, str_z("pipe"), x);
+    CHECK_INT(got.status, FS_ERROR);
+    CHECK(strstr(got_note, "not a regular file") != 0);
+    CHECK(lstat("pipe", &st) == 0 && S_ISFIFO(st.st_mode));
+    ops_write(4, str_z("sub"), x);                      // over a directory: it fails at the end...
+    CHECK(got.status != FS_OK);
+    CHECK_INT(ngot, 4);
+    DIR* dir = opendir(".");                            // ...and leaves no temporary file (which was beside it)
+    for (struct dirent* e; dir && (e = readdir(dir)) != 0;) CHECK(strstr(e->d_name, "barb-tmp") == 0);
+    if (dir) closedir(dir);
+    CHECK(unlink("sub/new.txt") == 0 && rmdir("sub") == 0 && unlink("link") == 0 && unlink("pipe") == 0);
+    CHECK(chdir("/") == 0 && rmdir(d) == 0);
+}
+
+// With no room for another operation a timer goes off at once: one that never did would hang a retry.
+static void test_too_many(void) {
+    ngot = 0;
+    for (int i = 0; i < 64; i++) ops_timer(100 + i, 100000);
+    CHECK_INT(ngot, 0);
+    ops_timer(7, 100000);
+    CHECK_INT(ngot, 1);
+    CHECK(got.kind == EV_TIMER && got.id == 7);
+    ops_shutdown();
+}
+
+// A stopped background task's children get the grace period to clean up in, after its shell has gone.
+static void test_stopped_task(void) {
+    char d[] = "/tmp/barb-test-XXXXXX";
+    CHECK(mkdtemp(d) != 0);
+    CHECK(chdir(d) == 0);
+    ngot = 0;
+    ops_spawn(12, str_z("(trap 'sleep 0.3; touch tidied; exit' TERM; touch ready; while :; do sleep 0.05; done) & wait"),
+              0, 1, str_z("log"));
+    while (access("ready", F_OK) != 0) usleep(10000);
+    ops_cancel(12);
+    while (!ngot) {
+        struct pollfd fds[8];
+        int n = ops_nfds();
+        ops_fill(fds);
+        ops_wait(fds, (nfds_t)n, ops_timeout_ms());
+        ops_service(fds);
+    }
+    CHECK(got.kind == EV_PROC && got.id == 12 && (got.flags & PROC_SIGNALED));
+    CHECK(access("tidied", F_OK) == 0);
+    unlink("tidied"); unlink("ready"); unlink("log");
+    CHECK(chdir("/") == 0 && rmdir(d) == 0);
+}
+
 int main(void) {
     alarm(60);                          // a wait that never returns is a failure, not a hang
     test_nothing_ready();
     test_ready();
     test_odd_descriptors();
+    ops_init(on_event, "", "");
+    test_writes();
+    test_too_many();
+    test_stopped_task();
     return checks_report("test_wait");
 }

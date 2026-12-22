@@ -834,7 +834,14 @@ void ops_write(int64_t id, str_t path, str_t data) {
 
 void ops_timer(int64_t id, int64_t ms) {
     op_t* o = alloc_op(K_TIMER, id);
-    if (!o) return;
+    if (!o) {                         // no room: early is better than never, which would hang a retry
+        ev_t e;
+        memset(&e, 0, sizeof e);
+        e.kind = EV_TIMER;
+        e.id = id;
+        deliver(&e);
+        return;
+    }
     o->deadline = ops_now_ms() + (ms > 0 ? ms : 0);
 }
 

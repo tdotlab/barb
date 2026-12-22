@@ -384,7 +384,14 @@ void ops_write(int64_t id, str_t path, str_t data) {
 
 void ops_timer(int64_t id, int64_t ms) {
     op_t* o = new_op(K_TIMER, id);
-    if (!o) return;   // the agent's timer never fires; it cannot be told otherwise
+    if (!o) {                         // no room: early is better than never, which would hang a retry
+        ev_t e;
+        memset(&e, 0, sizeof e);
+        e.kind = EV_TIMER;
+        e.id = id;
+        deliver(&e);
+        return;
+    }
     o->deadline = o->started + ms;
 }
 

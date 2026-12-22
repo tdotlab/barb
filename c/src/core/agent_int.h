@@ -44,6 +44,12 @@ typedef struct task {
     str_t cmd, log;
 } task_t;
 
+// A file the model has read or written, and what was in it then (seen_sum).
+typedef struct {
+    str_t path;
+    uint64_t sum;
+} seen_t;
+
 typedef struct wake {
     struct wake* next;
     int64_t id;
@@ -57,6 +63,7 @@ typedef struct {
     str_t path, s1, s2, data;
     int flag;
     int64_t n, n2;
+    uint64_t sum;    // what the file held when it was looked at (seen_sum)
 } tc_t;
 
 #define PH_DONE (-1)
@@ -84,7 +91,7 @@ struct agent {
     note_t *nhead, *ntail; // text waiting to join the next user message
     task_t* tasks;         // background tasks still running
     wake_t* wakes;         // timers set with schedule_wakeup
-    str_t* seen;           // files the model has read (or written) this session
+    seen_t* seen;          // files the model has read (or written) this session
     int nseen, capseen;
     unsigned always;       // BIT_*: the user said yes-always
 
@@ -103,7 +110,8 @@ struct agent {
     int quit_armed;
     int eof;
     int done;
-    int failed;            // the last model call ended in an API error (the exit status when we finish)
+    int failed;            // the exit status when we finish: 1 if the last model call ended in an API
+                           // error, 130 if the user interrupted the work and gave no more
 
     int64_t saves[SAVES_MAX]; // saves in flight (the oldest is forgotten when there are more)
     int nsaves;
@@ -127,8 +135,11 @@ act_t* emit_op(agent_t* g, actk_t kind, str_t a, str_t b, str_t c);
 int64_t new_id(agent_t* g);
 // End the current tool call. `summary`, if given, is shown to the user.
 void finish_call(agent_t* g, str_t result, int is_error, const char* summary);
-int seen_has(const agent_t* g, str_t path);
-void seen_add(agent_t* g, str_t path);
+// What the model knows of a file: whether it has read (or written) it, and if so what was in it.
+// A file the user or a command has changed since then is not one it may replace.
+const seen_t* seen_get(const agent_t* g, str_t path);
+void seen_add(agent_t* g, str_t path, uint64_t sum);
+uint64_t seen_sum(str_t contents);
 
 // tools.c
 extern const char TOOLS_JSON[];

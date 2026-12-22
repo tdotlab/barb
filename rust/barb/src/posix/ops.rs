@@ -10,7 +10,7 @@ use crate::common::{self, strerror, Ev, Output, HTTP_MAX};
 use barb_core::agent::{Exit, Fs};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -130,6 +130,9 @@ fn mkdir_p(p: &Path) {
     }
 }
 
+// A pipe, a device or a socket: reading one may never end, and replacing one loses it.
+const NOT_A_FILE: &str = "it is not a regular file (a pipe, a device or a socket)";
+
 fn fs_status(e: &std::io::Error) -> Fs {
     match e.raw_os_error() {
         Some(2) | Some(20) => Fs::NotFound, // ENOENT, ENOTDIR
@@ -175,7 +178,7 @@ impl Ops {
         if bg {
             let lp = path(log);
             mkdir_p(lp);
-            let f = match OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(lp) {
+            let f = match OpenOptions::new().write(true).create(true).truncate(true).open(lp) {
                 Ok(f) => f,
                 Err(e) => {
                     let why = format!("cannot open the log file {}: {}", lp.display(), strerror(&e));
@@ -285,10 +288,8 @@ impl Ops {
 
     // ---- timers and the rest ----
 
+    /// (There is always room for a timer: one that never fired would hang a retry.)
     pub fn timer(&mut self, id: i64, ms: i64) {
-        if self.full() {
-            return;
-        }
         let mut o = Op::new(Kind::Timer, id);
         o.deadline = now() + ms.max(0);
         self.ops.push(o);
@@ -382,8 +383,13 @@ impl Ops {
             }
             if o.status.is_some() {
                 // Anything the command left running (a server it started) is no longer wanted,
-                // unless this is a background task, which owns its group until it ends.
-                if !o.bg {
+                // unless this is a background task, which owns its group until it ends. When that
+                // is told to stop, what it started has the same grace as the task itself.
+                if o.bg && o.cancelled && now < o.kill_at && sys::group_alive(o.pid) {
+                    i += 1;
+                    continue;
+                }
+                if !o.bg || o.cancelled {
                     o.kill(SIGKILL);
                 }
                 let o = self.ops.remove(i);
@@ -435,8 +441,9 @@ fn finish(mut o: Op, q: &mut VecDeque<Ev>) {
     }
 }
 
+// O_NONBLOCK: opening a named pipe waits for someone to write to it, and no Ctrl-C ends that wait.
 fn read_file(id: i64, p: &Path) -> Ev {
-    let f = match File::open(p) {
+    let f = match OpenOptions::new().read(true).custom_flags(sys::O_NONBLOCK).open(p) {
         Ok(f) => f,
         Err(e) => return file_err(id, &e),
     };
@@ -447,7 +454,10 @@ fn read_file(id: i64, p: &Path) -> Ev {
     if md.is_dir() {
         return Ev::File { id, status: Fs::IsDir, data: Vec::new(), note: Vec::new() };
     }
-    if md.is_file() && md.len() > READ_LIMIT {
+    if !md.is_file() {
+        return Ev::file(id, Fs::Error, NOT_A_FILE);
+    }
+    if md.len() > READ_LIMIT {
         return Ev::file(id, Fs::TooBig, &format!("{} bytes, the limit is {}", md.len(), READ_LIMIT));
     }
     let mut b = Vec::new();
@@ -463,12 +473,17 @@ fn read_file(id: i64, p: &Path) -> Ev {
 
 fn write_file(id: i64, p: &Path, data: &[u8]) -> Ev {
     let target = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let there = fs::metadata(&target).ok();
+    if there.as_ref().is_some_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ev::file(id, Fs::Error, NOT_A_FILE);
+    }
     mkdir_p(&target);
     let mut tmp = target.clone().into_os_string();
     tmp.push(format!(".barb-tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
-    let mut f = match OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) {
+    let mode = there.map(|m| m.permissions().mode() & 0o7777).unwrap_or_else(|| 0o666 & !sys::umask_now());
+    let _ = fs::remove_file(&tmp); // one that a dead barb with this process id left
+    let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
         Ok(f) => f,
         Err(e) => return file_err(id, &e),
     };
@@ -561,6 +576,47 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_task_takes_what_it_started_with_it() {
+        let d = dir("stop");
+        let (mut ops, mut q) = (Ops::new(vec![], vec![]), VecDeque::new());
+        // the shell goes at SIGTERM; what it started does not listen
+        let cmd = format!("(trap '' TERM; touch {}/ready; sleep 30; sleep 30) & wait", d.display());
+        ops.spawn(&mut q, 11, cmd.as_bytes(), 0, true, d.join("log").as_os_str().as_bytes());
+        let pid = ops.ops[0].pid;
+        let t = Instant::now();
+        while !d.join("ready").exists() {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ops.cancel(11);
+        run(&mut ops, &mut q, |q| !q.is_empty());
+        assert!(matches!(q.pop_front(), Some(Ev::Proc { id: 11, exit: Exit::Signaled, .. })));
+        let t = Instant::now();
+        while sys::group_alive(pid) {
+            assert!(t.elapsed().as_secs() < 5, "something of the task is still running");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_stopped_task_has_time_to_clean_up() {
+        let d = dir("tidy");
+        let (mut ops, mut q) = (Ops::new(vec![], vec![]), VecDeque::new());
+        // the shell goes at SIGTERM; what it started has something to do first
+        let p = d.display();
+        let cmd = format!("(trap 'sleep 0.3; touch {p}/tidied; exit' TERM; touch {p}/ready; while :; do sleep 0.05; done) & wait");
+        ops.spawn(&mut q, 12, cmd.as_bytes(), 0, true, d.join("log").as_os_str().as_bytes());
+        let t = Instant::now();
+        while !d.join("ready").exists() {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ops.cancel(12);
+        run(&mut ops, &mut q, |q| !q.is_empty());
+        assert!(d.join("tidied").exists());
+    }
+
+    #[test]
     fn unstartable_things_fail_at_once() {
         let (mut ops, mut q) = (Ops::new(vec![], vec![]), VecDeque::new());
         ops.spawn(&mut q, 5, b"true", 0, true, b"/nonexistent-dir/\0/x");
@@ -577,6 +633,10 @@ mod tests {
         assert!(matches!(q.pop_front(), Some(Ev::Http { id: 7, status: 0, .. })));
         ops.cancel(100);
         assert_eq!(ops.ops.len(), MAX_OPS - 1, "a cancelled timer is gone");
+        ops.timer(100, 100000);
+        ops.timer(8, 0);
+        run(&mut ops, &mut q, |q| !q.is_empty());
+        assert_eq!(q.pop_front(), Some(Ev::Timer { id: 8 }), "a timer always has room");
     }
 
     #[test]
@@ -599,7 +659,7 @@ mod tests {
         let (mut ops, mut q) = (Ops::new(vec![], vec![]), VecDeque::new());
         ops.write(&mut q, 1, pb, b"hello");
         assert!(matches!(q.pop_front(), Some(Ev::File { id: 1, status: Fs::Ok, .. })));
-        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644, "a new file");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o666 & !sys::umask_now(), "a new file");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         ops.write(&mut q, 2, pb, b"again");
         q.pop_front();
@@ -624,6 +684,18 @@ mod tests {
             Some(Ev::File { id: 8, status: Fs::TooBig, note, .. }) => assert_eq!(note, b"8388609 bytes, the limit is 8388608"),
             e => panic!("{:?}", e),
         }
+        // A named pipe is refused: not waited on for ever, nor replaced by a file.
+        let pipe = d.join("pipe");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        ops.read(&mut q, 9, pipe.as_os_str().as_bytes());
+        ops.write(&mut q, 10, pipe.as_os_str().as_bytes(), b"x");
+        for _ in 0..2 {
+            match q.pop_front() {
+                Some(Ev::File { status: Fs::Error, note, .. }) => assert_eq!(note, NOT_A_FILE.as_bytes()),
+                e => panic!("{:?}", e),
+            }
+        }
+        assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
         // the temporary file sits beside its target, so a failed write over `sub` left it in `d`
         let left: Vec<_> = [d.clone(), d.join("sub")]
             .iter()

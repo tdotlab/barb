@@ -61,22 +61,30 @@ void sayz(agent_t* g, int style, const char* z) { say(g, style, str_z(z)); }
 
 // ---- the files the model has seen ----
 
-int seen_has(const agent_t* g, str_t path) {
-    for (int i = 0; i < g->nseen; i++) if (str_eq(g->seen[i], path)) return 1;
+// FNV-1a: enough to notice an edit, and nobody gains by forging one.
+uint64_t seen_sum(str_t s) {
+    uint64_t h = 14695981039346656037u;
+    for (size_t i = 0; i < s.n; i++) h = (h ^ (unsigned char)s.p[i]) * 1099511628211u;
+    return h;
+}
+
+const seen_t* seen_get(const agent_t* g, str_t path) {
+    for (int i = 0; i < g->nseen; i++) if (str_eq(g->seen[i].path, path)) return &g->seen[i];
     return 0;
 }
 
-void seen_add(agent_t* g, str_t path) {
-    if (seen_has(g, path)) return;
+void seen_add(agent_t* g, str_t path, uint64_t sum) {
+    for (int i = 0; i < g->nseen; i++) if (str_eq(g->seen[i].path, path)) { g->seen[i].sum = sum; return; }
     if (g->nseen == g->capseen) {
         int cap = g->capseen ? g->capseen * 2 : 32;
-        str_t* v = arena_alloc(&g->life, (size_t)cap * sizeof *v);
+        seen_t* v = arena_alloc(&g->life, (size_t)cap * sizeof *v);
         if (!v) return;
         if (g->nseen) memcpy(v, g->seen, (size_t)g->nseen * sizeof *v);
         g->seen = v;
         g->capseen = cap;
     }
-    g->seen[g->nseen++] = str_dup(&g->life, path);
+    g->seen[g->nseen].path = str_dup(&g->life, path);
+    g->seen[g->nseen++].sum = sum;
 }
 
 // ---- text waiting for the next user message ----
@@ -1067,6 +1075,7 @@ static void on_interrupt(agent_t* g) {
         return;
     }
     g->quit_armed = 0;
+    g->failed = 130;  // until the model answers again: a script must not take this for success
 }
 
 static task_t** find_task(agent_t* g, int64_t id) {

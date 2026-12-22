@@ -18,6 +18,7 @@
 // 50 ms (250 ms for background tasks). That costs a system call, never a model call.
 #include "ulib.h"
 #include "../core/agent.h"
+#include "../core/api.h"
 #include "../core/compact.h"
 #include "ops.h"
 
@@ -486,7 +487,7 @@ int main(int argc, char** argv) {
     snprintf(base, sizeof base, "%s", url);
     size_t bl = strlen(base);
     while (bl && base[bl - 1] == '/') base[--bl] = 0;
-    if (!strncmp(base, "http://", 7) && strncmp(base + 7, "127.0.0.1", 9) && strncmp(base + 7, "localhost", 9))
+    if (api_base_exposed(base))
         dprintf(STDERR_FILENO, "barb: warning: %s is plain http, so your API key will cross the network unencrypted.\n", base);
 
     if (cwd_arg) {

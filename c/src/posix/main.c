@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../core/agent.h"
+#include "../core/api.h"
 #include "../core/compact.h"
 #include "../ui/keys.h"
 #include "../ui/screen.h"
@@ -793,8 +794,11 @@ int main(int argc, char** argv) {
 
     // Take the key out of the environment: every command the model runs inherits it otherwise,
     // and `echo $ANTHROPIC_API_KEY` would show it. Only the platform layer holds it from here.
-    const char* key_env = getenv("ANTHROPIC_API_KEY");
+    // unsetenv only forgets where the value is; /proc/PID/environ would still show it, so it is
+    // wiped where it lies.
+    char* key_env = getenv("ANTHROPIC_API_KEY");
     char* key = key_env ? strdup(key_env) : 0;
+    if (key) memset(key_env, 0, strlen(key_env));
     unsetenv("ANTHROPIC_API_KEY");
     if (!key || !*key) {
         fprintf(stderr, "barb: ANTHROPIC_API_KEY is not set.\n");
@@ -805,8 +809,7 @@ int main(int argc, char** argv) {
     char* base_copy = strdup(base);
     size_t bl = strlen(base_copy);
     while (bl && base_copy[bl - 1] == '/') base_copy[--bl] = 0;
-    if (!strncmp(base_copy, "http://", 7) && strncmp(base_copy + 7, "127.0.0.1", 9) &&
-        strncmp(base_copy + 7, "localhost", 9) && strncmp(base_copy + 7, "[::1]", 5))
+    if (api_base_exposed(base_copy))
         fprintf(stderr, "barb: warning: ANTHROPIC_BASE_URL is plain http, so your API key will cross the network unencrypted.\n");
 
     char cwd[4096];

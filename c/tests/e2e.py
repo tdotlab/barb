@@ -9,7 +9,7 @@ It runs on Linux, macOS and Windows. What differs is gathered in one place below
 the command lines of running processes, how to press Ctrl-C at barb, and how to give it a
 terminal (a pty, or a Windows pseudo console).
 """
-import itertools, json, os, re, signal, subprocess, sys, tempfile, threading, time
+import itertools, json, os, re, signal, stat, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WIN = os.name == "nt"
@@ -260,10 +260,82 @@ def test_key_not_inherited():
     check(p.returncode == 0, f"exit status {p.returncode}: {p.stderr}")
     out, err = result_of(fake.requests[1], "toolu_bash_0") if len(fake.requests) == 2 else (None, None)
     check(out is not None and KEY not in out, f"the key reached a command: {out!r}")
-    check(out is not None and "[]" in out, f"variable should be empty: {out!r}")
+    check(out is not None and "[]\n0" in out.replace("\r", ""), f"the variable should be gone: {out!r}")
     check(fake.requests and fake.requests[0]["model"] and not any(KEY in json.dumps(r) for r in fake.requests),
           "the key is in a request body")
     no_problems(fake, "key_not_inherited")
+    fake.stop()
+
+
+def test_key_wiped_from_the_environment():
+    """...nor find it in the environment barb was started with, which Linux shows to anyone with
+    the same user id, whatever the program unset since."""
+    if not os.path.exists("/proc/self/environ"): return
+    d = tempfile.mkdtemp()
+    fake = Fake([tools(("bash", {"command": "tr '\\0' '\\n' < /proc/$PPID/environ"})), text("done")])
+    p, _ = run(fake, ["-p", "show me yours", "--yes"], d)
+    out, err = result_of(fake.requests[1], "toolu_bash_0") if len(fake.requests) == 2 else (None, None)
+    check(out is not None and "PATH=" in out and "ANTHROPIC_BASE_URL=" in out, f"barb's own environment: {out!r}")
+    check(out is not None and KEY not in out, "the key can be read from barb's environment")
+    no_problems(fake, "key_wiped")
+    fake.stop()
+
+
+def test_not_regular_files():
+    """A named pipe is refused, not waited on for ever (nor replaced by a file)."""
+    if WIN: return
+    d = tempfile.mkdtemp()
+    pipe = os.path.join(d, "pipe")
+    os.mkfifo(pipe)
+    fake = Fake([tools(("read_file", {"path": "pipe"}), ("write_file", {"path": "pipe", "content": "x"})), text("ok")])
+    pr = start(["-p", "x", "--yes"], d, env_for(fake))
+    try:
+        pr.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        pr.kill(); pr.communicate(); check(False, "reading a named pipe hangs")
+    for t in ("toolu_read_file_0", "toolu_write_file_1"):
+        out, err = result_of(fake.requests[-1], t)
+        check(err and out is not None and "not a regular file" in out, f"{t}: {out!r}")
+    check(stat.S_ISFIFO(os.lstat(pipe).st_mode), "the pipe is still a pipe")
+    fake.stop()
+
+
+def test_umask():
+    """New files get the permissions the user's umask leaves them; a saved conversation too."""
+    if WIN: return
+    d = tempfile.mkdtemp()
+    fake = Fake([tools(("write_file", {"path": "private.txt", "content": "x"})), text("ok")])
+    p = subprocess.run(["sh", "-c", 'umask 077; exec "$0" -p x --yes', BARB], cwd=d, env=env_for(fake), capture_output=True, **TEXT, timeout=60)
+    check(p.returncode == 0, f"exit {p.returncode}: {p.stderr}")
+    sd = os.path.join(d, ".barb", "sessions")
+    for f in [os.path.join(d, "private.txt")] + [os.path.join(sd, n) for n in os.listdir(sd)]:
+        mode = os.stat(f).st_mode & 0o777
+        check(mode == 0o600, f"{f}: mode {mode:o} under umask 077")
+    fake.stop()
+
+
+def test_leftovers():
+    """What a command leaves running goes when the command ends; and a background task that is told
+    to stop takes what it started with it, even what does not listen to SIGTERM."""
+    if WIN: return
+    d = tempfile.mkdtemp()
+    fake = Fake([tools(("bash", {"command": "sleep 34.5 & echo started"})), text("ok")])
+    p, _ = run(fake, ["-p", "x", "--yes"], d)
+    out, _ = result_of(fake.requests[1], "toolu_bash_0") if len(fake.requests) > 1 else (None, None)
+    check(out == "started\n[exit code: 0]", f"the command: {out!r}")
+    check(not running("sleep", "34.5"), "what a foreground command left running is gone")
+    fake.stop()
+
+    def stop_it(req):
+        out, _ = result_of(req, "toolu_bash_0")
+        time.sleep(0.5)                       # the trap is installed by now
+        return tools(("task_stop", {"task_id": int(re.search(r"background task (\d+)", out).group(1))}))
+    fake = Fake([tools(("bash", {"command": "sh -c \"trap '' TERM; sleep 35.5; sleep 35.6\" & sleep 35.7", "run_in_background": True})),
+                 stop_it, text("waiting for it"), text("stopped")])
+    p, took = run(fake, ["-p", "x", "--yes"], d)
+    check(p.returncode == 0 and len(fake.requests) == 4, f"exit {p.returncode}, {len(fake.requests)} requests: {p.stderr}")
+    check(took < 10, f"stopping took {took:.1f}s")
+    check(not any(running("sleep", t) for t in ("35.5", "35.6", "35.7")), "a stopped task leaves nothing running")
     fake.stop()
 
 
@@ -320,6 +392,7 @@ def test_timeout_and_interrupt():
     time.sleep(0.5)
     check(len(fake.requests) == 1, f"{len(fake.requests)} requests after interrupt")
     check(not running("sleep", "32.5"), "the interrupted command was killed")
+    check(pr.returncode == 130, f"an interrupted run must not look like a success: exit {pr.returncode}")
     fake.stop()
 
     # Ctrl-C while the model is thinking cancels the request and leaves no curl behind.
@@ -335,6 +408,7 @@ def test_timeout_and_interrupt():
         pr.kill(); out, err = pr.communicate(); check(False, "barb did not stop on SIGINT during a request")
     check(time.time() - t0 < 5, "stopped quickly")
     check("Interrupted." in err, f"stderr {err!r}")
+    check(pr.returncode == 130, f"interrupted while waiting for the model: exit {pr.returncode}")
     time.sleep(0.5)
     check(not running("connect-timeout"), "curl was killed")
     fake.server.shutdown()          # the handler thread is still asleep; do not wait for it
@@ -935,7 +1009,8 @@ def test_startup_errors():
 
 
 if __name__ == "__main__":
-    for t in (test_startup_errors, test_files_and_bash, test_key_not_inherited, test_background_wake, test_timeout_and_interrupt,
+    for t in (test_startup_errors, test_files_and_bash, test_key_not_inherited, test_key_wiped_from_the_environment,
+              test_not_regular_files, test_umask, test_leftovers, test_background_wake, test_timeout_and_interrupt,
               test_permissions_and_errors, test_interactive_pipe, test_interactive_interrupt, test_interactive_permissions,
               test_one_key_typeahead, test_line_editing, test_paste, test_suspend, test_instructions, test_sessions,
               test_verbose_and_compaction):
